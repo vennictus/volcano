@@ -341,3 +341,42 @@ func TestAddPodWithUnresolvedResourceClaimTemplateCachesTaskForResync(t *testing
 func pointerString(s string) *string {
 	return &s
 }
+
+func TestAddPodWithUnsyncedResourceClaimCachesTaskForResync(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.DynamicResourceAllocation, true)
+
+	// The pod names its ResourceClaim directly. The claim exists in the API
+	// server, but its ADD event hasn't reached the scheduler's ResourceClaim
+	// assume cache yet (different informers, no ordering), so the lookup in
+	// buildTaskDRAInfo returns not-found. The task must still be cached and
+	// queued for resync, as for a ResourceClaimTemplate claim, instead of the
+	// pod being dropped.
+	sc := newMockSchedulerCache("volcano")
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-direct",
+			Namespace: "default",
+			UID:       types.UID("pod-direct-uid"),
+			Annotations: map[string]string{
+				schedulingv1beta1.KubeGroupNameAnnotationKey: "pg-direct",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: "volcano",
+			ResourceClaims: []v1.PodResourceClaim{
+				{Name: "claim1", ResourceClaimName: pointerString("claim-direct")},
+			},
+		},
+	}
+
+	err := sc.addPod(pod)
+	assert.NoError(t, err)
+
+	job, found := sc.Jobs[schedulingapi.JobID("default/pg-direct")]
+	assert.True(t, found)
+	if assert.NotNil(t, job) {
+		_, found = job.Tasks[schedulingapi.TaskID("pod-direct-uid")]
+		assert.True(t, found)
+	}
+	assert.Equal(t, 1, sc.errTasks.Len())
+}

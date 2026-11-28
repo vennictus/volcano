@@ -18,6 +18,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -2109,7 +2110,11 @@ func (sc *SchedulerCache) buildTaskDRAInfo(pod *v1.Pod) (map[string]*schedulinga
 
 		obj, err := sc.resourceClaimCache.Get(claimKey)
 		if err != nil || obj == nil {
-			if templateClaim {
+			// The ResourceClaim informer can lag behind the pod informer, so a
+			// claim the pod names directly may simply not be in the cache yet.
+			// Treat that like an unresolved template claim: addPod then caches
+			// the task and resyncs it instead of dropping the pod.
+			if templateClaim || errors.Is(err, assumecache.ErrNotFound) {
 				if err != nil {
 					return nil, nil, nil, &pendingDRAResourceClaimError{
 						err: fmt.Errorf("ResourceClaim %s for pod %s/%s is not synced yet: %w", claimKey, pod.Namespace, pod.Name, err),
