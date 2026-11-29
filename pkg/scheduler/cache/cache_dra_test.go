@@ -30,7 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
+	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
@@ -340,4 +342,237 @@ func TestAddPodWithUnresolvedResourceClaimTemplateCachesTaskForResync(t *testing
 
 func pointerString(s string) *string {
 	return &s
+}
+
+func directClaimPod(uid string) *v1.Pod {
+	return &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-direct",
+			Namespace: "default",
+			UID:       types.UID(uid),
+			Annotations: map[string]string{
+				schedulingv1beta1.KubeGroupNameAnnotationKey: "pg-direct",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: "volcano",
+			ResourceClaims: []v1.PodResourceClaim{
+				{Name: "claim1", ResourceClaimName: pointerString("claim-direct")},
+			},
+		},
+	}
+}
+
+func directClaim() *resourcev1.ResourceClaim {
+	return &resourcev1.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-direct", Namespace: "default"},
+		Spec: resourcev1.ResourceClaimSpec{
+			Devices: resourcev1.DeviceClaim{
+				Requests: []resourcev1.DeviceRequest{
+					{
+						Name:    "req1",
+						Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: "gpu.com", Count: 1},
+					},
+				},
+			},
+		},
+	}
+}
+
+// startPendingPodAddCache returns a mock cache whose informers and pending Pod
+// worker are running, so objects created through its fake client reach the
+// cache through the normal event handlers.
+func startPendingPodAddCache(t *testing.T) *SchedulerCache {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.DynamicResourceAllocation, true)
+	sc := NewDefaultMockSchedulerCache("volcano")
+	stop := make(chan struct{})
+	sc.informerFactory.Start(stop)
+	sc.informerFactory.WaitForCacheSync(stop)
+	go wait.Until(sc.processPendingPodAdd, 0, stop)
+	t.Cleanup(func() {
+		close(stop)
+		ShutdownMockSchedulerCache(sc)
+	})
+	return sc
+}
+
+func cachedDirectClaimTask(sc *SchedulerCache, uid string) *schedulingapi.TaskInfo {
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+	if job := sc.Jobs[schedulingapi.JobID("default/pg-direct")]; job != nil {
+		if task := job.Tasks[schedulingapi.TaskID(uid)]; task != nil {
+			return task.Clone()
+		}
+	}
+	return nil
+}
+
+func TestAddPodWithMissingDirectResourceClaimRetriesUntilClaimIsCached(t *testing.T) {
+	sc := startPendingPodAddCache(t)
+	ctx := context.Background()
+	key := "default/pod-direct/pod-direct-uid"
+
+	// The Pod reaches the cache before the ResourceClaim it names. It must
+	// stay out of the cache, without DRA requests, and its add is retried.
+	_, err := sc.kubeClient.CoreV1().Pods("default").Create(ctx, directClaimPod("pod-direct-uid"), metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool { return sc.pendingPodAdds.NumRequeues(key) > 0 }, 5*time.Second, 10*time.Millisecond)
+	assert.Never(t, func() bool { return cachedDirectClaimTask(sc, "pod-direct-uid") != nil }, 300*time.Millisecond, 10*time.Millisecond)
+
+	// Once the claim is cached, the retry adds the Pod with its DRA requests.
+	_, err = sc.kubeClient.ResourceV1().ResourceClaims("default").Create(ctx, directClaim(), metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool { return cachedDirectClaimTask(sc, "pod-direct-uid") != nil }, 10*time.Second, 10*time.Millisecond)
+	task := cachedDirectClaimTask(sc, "pod-direct-uid")
+	if assert.NotNil(t, task) {
+		assert.Equal(t, map[string]*schedulingapi.DRAResource{"gpu.com": {Count: 1}}, task.DRAResreq)
+		assert.Equal(t, []string{"default/claim-direct"}, task.ResourceClaimKeys)
+	}
+	assert.Eventually(t, func() bool { return sc.pendingPodAdds.NumRequeues(key) == 0 }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestPendingPodAddStopsWhenPodIsDeleted(t *testing.T) {
+	sc := startPendingPodAddCache(t)
+	ctx := context.Background()
+	key := "default/pod-direct/pod-direct-uid"
+
+	_, err := sc.kubeClient.CoreV1().Pods("default").Create(ctx, directClaimPod("pod-direct-uid"), metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool { return sc.pendingPodAdds.NumRequeues(key) > 0 }, 5*time.Second, 10*time.Millisecond)
+
+	assert.NoError(t, sc.kubeClient.CoreV1().Pods("default").Delete(ctx, "pod-direct", metav1.DeleteOptions{}))
+	_, err = sc.kubeClient.ResourceV1().ResourceClaims("default").Create(ctx, directClaim(), metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	assert.Eventually(t, func() bool { return sc.pendingPodAdds.NumRequeues(key) == 0 }, 10*time.Second, 10*time.Millisecond)
+	assert.Nil(t, cachedDirectClaimTask(sc, "pod-direct-uid"))
+}
+
+func TestAddPendingPodSkipsReplacedOrAlreadyCachedPod(t *testing.T) {
+	sc := startPendingPodAddCache(t)
+	ctx := context.Background()
+
+	// Claim first, so the informer adds the Pod normally.
+	_, err := sc.kubeClient.ResourceV1().ResourceClaims("default").Create(ctx, directClaim(), metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		_, err := sc.resourceClaimCache.Get("default/claim-direct")
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	_, err = sc.kubeClient.CoreV1().Pods("default").Create(ctx, directClaimPod("pod-direct-uid"), metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool { return cachedDirectClaimTask(sc, "pod-direct-uid") != nil }, 5*time.Second, 10*time.Millisecond)
+
+	// A retry left over from an older Pod with the same name is dropped.
+	assert.True(t, sc.addPendingPod("default/pod-direct/old-uid"))
+	assert.Nil(t, cachedDirectClaimTask(sc, "old-uid"))
+
+	// A retry for a Pod that is already cached is dropped without re-adding it.
+	assert.True(t, sc.addPendingPod("default/pod-direct/pod-direct-uid"))
+	sc.Mutex.Lock()
+	assert.Len(t, sc.Jobs[schedulingapi.JobID("default/pg-direct")].Tasks, 1)
+	sc.Mutex.Unlock()
+}
+
+// pausingPodInformer returns a lister that blocks right after each Pod read,
+// so a test can delete the Pod between the retry's read and its add.
+type pausingPodInformer struct {
+	coreinformers.PodInformer
+	read, resume chan struct{}
+}
+
+func (i pausingPodInformer) Lister() corelisters.PodLister {
+	return pausingPodLister{i.PodInformer.Lister(), i.read, i.resume}
+}
+
+type pausingPodLister struct {
+	corelisters.PodLister
+	read, resume chan struct{}
+}
+
+func (l pausingPodLister) Pods(namespace string) corelisters.PodNamespaceLister {
+	return pausingPodNamespaceLister{l.PodLister.Pods(namespace), l.read, l.resume}
+}
+
+type pausingPodNamespaceLister struct {
+	corelisters.PodNamespaceLister
+	read, resume chan struct{}
+}
+
+func (l pausingPodNamespaceLister) Get(name string) (*v1.Pod, error) {
+	pod, err := l.PodNamespaceLister.Get(name)
+	close(l.read)
+	<-l.resume
+	return pod, err
+}
+
+func TestPendingPodAddDoesNotAddPodDeletedDuringRetry(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.DynamicResourceAllocation, true)
+	sc := NewDefaultMockSchedulerCache("volcano")
+	t.Cleanup(func() { ShutdownMockSchedulerCache(sc) })
+	stop := make(chan struct{})
+	defer close(stop)
+	sc.informerFactory.Start(stop)
+	sc.informerFactory.WaitForCacheSync(stop)
+
+	// The Pod is in the informer index, its claim is not cached yet, so its
+	// add is deferred.
+	pod := directClaimPod("pod-direct-uid")
+	indexer := sc.podInformer.Informer().GetIndexer()
+	assert.NoError(t, indexer.Add(pod))
+	sc.AddPod(pod)
+	key := "default/pod-direct/pod-direct-uid"
+	assert.Positive(t, sc.pendingPodAdds.NumRequeues(key))
+	assert.Nil(t, cachedDirectClaimTask(sc, "pod-direct-uid"))
+
+	_, err := sc.kubeClient.ResourceV1().ResourceClaims("default").Create(context.Background(), directClaim(), metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		_, err := sc.resourceClaimCache.Get("default/claim-direct")
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// The retry reads the Pod, then the Pod is deleted (index first, then the
+	// delete handler, as the informer does) before the retry goes on.
+	read, resume := make(chan struct{}), make(chan struct{})
+	sc.podInformer = pausingPodInformer{sc.podInformer, read, resume}
+	retried := make(chan struct{})
+	go func() {
+		defer close(retried)
+		sc.addPendingPod(key)
+	}()
+	<-read
+	assert.NoError(t, indexer.Delete(pod))
+	deleted := make(chan struct{})
+	go func() {
+		defer close(deleted)
+		sc.DeletePod(pod)
+	}()
+	select {
+	case <-deleted: // the delete handler did not wait for the retry
+	case <-time.After(200 * time.Millisecond): // it waits for the cache lock
+	}
+	close(resume)
+	<-retried
+	<-deleted
+
+	assert.Nil(t, cachedDirectClaimTask(sc, "pod-direct-uid"), "the retry added a deleted Pod")
+}
+
+func TestAddPendingPodSkipsPodNotHandledByThisScheduler(t *testing.T) {
+	sc := startPendingPodAddCache(t)
+	_, err := sc.kubeClient.ResourceV1().ResourceClaims("default").Create(context.Background(), directClaim(), metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		_, err := sc.resourceClaimCache.Get("default/claim-direct")
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// The lister holds every Pod, including ones the informer's handlers
+	// filter out. A retry must not add a Pod this scheduler doesn't handle.
+	pod := directClaimPod("pod-direct-uid")
+	pod.Spec.SchedulerName = "other-scheduler"
+	assert.NoError(t, sc.podInformer.Informer().GetIndexer().Add(pod))
+	assert.True(t, sc.addPendingPod("default/pod-direct/pod-direct-uid"))
+	assert.Nil(t, cachedDirectClaimTask(sc, "pod-direct-uid"))
 }
